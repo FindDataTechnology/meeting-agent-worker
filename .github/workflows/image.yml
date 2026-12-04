@@ -28,6 +28,14 @@ jobs:
           password: ${{ secrets.TCR_PASS }}
       - id: sha
         run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - id: prev
+        name: Read current digest on main (content baseline)
+        run: |
+          img="${{ env.REGISTRY }}/${{ env.NAMESPACE }}/${{ env.IMAGE_NAME }}"
+          cur=$(docker buildx imagetools inspect "$img:main" \
+                --format '{{.Manifest.Digest}}' 2>/dev/null || true)
+          echo "digest=$cur" >> "$GITHUB_OUTPUT"
+          echo "current main digest: ${cur:-<none, first build>}"
       - name: Build (load)
         uses: docker/build-push-action@v6
         with:
@@ -52,6 +60,25 @@ jobs:
           docker push "$img:${{ steps.sha.outputs.tag }}"
           docker tag "$img:${{ steps.sha.outputs.tag }}" "$img:main"
           docker push "$img:main"
+      # Content gate: digest compared against main baseline, mint immutable
+      # sha-<commit> tag only when content actually changed (content-gate R3).
+      - name: Content gate — mint immutable tag only when content changed
+        env:
+          OLD: ${{ steps.prev.outputs.digest }}
+          IMG: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          NEW=$(docker buildx imagetools inspect "$IMG:main" \
+                --format '{{.Manifest.Digest}}' 2>/dev/null || true)
+          [ -n "$NEW" ] || { echo "::error::registry reports no digest for :main"; exit 1; }
+          if [ "$NEW" = "$OLD" ]; then
+            echo "content unchanged ($NEW): not minting a new tag"
+            exit 0
+          fi
+          tag="sha-${GITHUB_SHA::7}"
+          docker buildx imagetools create -t "$IMG:$tag" "$IMG@$NEW"
+          echo "minted $tag -> $NEW"
+
       - name: Report
         run: |
           img="${{ env.REGISTRY }}/${{ env.NAMESPACE }}/${{ env.IMAGE_NAME }}"
